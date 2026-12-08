@@ -41,5 +41,5 @@ def load_flipp_deals(path: Path, store_name: str) -> pd.DataFrame:
         })
     return pd.DataFrame(rows)
 
-load_flipp_deals("/content/flyer.json", "Food Basics")
+# load_flipp_deals("/content/flyer.json", "Food Basics")
   

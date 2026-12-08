@@ -1,8 +1,11 @@
-def solve_basket(recipes_df, flyer_df, nutrition_targets,
+from src.ingredient_matcher import match_ingredient
+import pulp
+
+def solve_basket(recipes_df, flyer_df, nutrition_targets, rating_store,
                  days=7, meals_per_day=3, budget=50.0,
                  travel_penalty=4.0, supplement_offsets=None,
                  recently_used=None, recipes_per_week=3,
-                 calories_per_meal=400.0):
+                 calories_per_meal=400.0 ):
     import math
     recently_used_set = set(recently_used or [])
     recipes_df = recipes_df[~recipes_df["id"].isin(recently_used_set)].copy()
@@ -32,14 +35,23 @@ def solve_basket(recipes_df, flyer_df, nutrition_targets,
                 ingredient_to_flyer[(rid, ing)] = m.index[0]
 
     prob = pulp.LpProblem("basket", pulp.LpMinimize)
-    cook = {rid: pulp.LpVariable(f"cook_{rid}", category="Binary") for rid in recipe_ids}
-    n_cooks = {rid: pulp.LpVariable(f"ncooks_{rid}", lowBound=0, category="Integer")
-               for rid in recipe_ids}
-    buy = {fi: pulp.LpVariable(f"buy_{fi}", lowBound=0, category="Integer")
-           for fi in flyer_idx}
+    cook = {rid: pulp.LpVariable(f"cook_{rid}", cat="Binary") for rid in recipe_ids}
+    n_cooks = {rid: pulp.LpVariable(f"ncooks_{rid}", lowBound=0, cat="Integer") for rid in recipe_ids}
+    buy = {fi: pulp.LpVariable(f"buy_{fi}", lowBound=0, cat="Integer") for fi in flyer_idx}
 
-    # Objective
-    prob += pulp.lpSum(flyer_df.loc[fi, "price"] * buy[fi] for fi in flyer_idx)
+     # 1. Set up the real grocery cost variable
+     # 1. Set up the real grocery cost variable
+    grocery_cost = pulp.lpSum(flyer_df.loc[fi, "price"] * buy[fi] for fi in flyer_idx)
+
+    # 2. Calculate preference penalty
+    preference_penalty = 0
+    for rid in recipe_ids:
+        score = rating_store.get_score(rid)
+        if score < 3.0: 
+            preference_penalty += 5.0 * cook[rid] 
+
+    # 3. Objective: Minimize (Grocery Cost + Preference Penalty)
+    prob += grocery_cost + preference_penalty
 
     # Exactly N recipes
     prob += pulp.lpSum(cook.values()) == recipes_per_week
@@ -74,7 +86,7 @@ def solve_basket(recipes_df, flyer_df, nutrition_targets,
     selected = [rid for rid in recipe_ids if cook[rid].value() and cook[rid].value() > 0.5]
     return {
         "status": status,
-        "cost": pulp.value(prob.objective) if status == "Optimal" else None,
+        "cost": pulp.value(grocery_cost) if status == "Optimal" else None, # <-- Reports real cost!
         "selected_recipes": selected,
         "n_cooks": {rid: int(n_cooks[rid].value() or 0) for rid in recipe_ids},
         "purchases": [
