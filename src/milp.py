@@ -46,6 +46,12 @@ PANTRY_STAPLES = {
     # Treated as always on hand by user decision (2026-12-08).
     "garlic": {"clove", "head", "crushed", "pressed", "peeled"},
     "juice": {"lemon", "lime", "orange", "grapefruit", "squeezed", "freshly", "bottled"},
+    # Plain rice of any variety. "Rice noodles", "rice paper", "cauliflower
+    # rice" etc. are not staples: their other words are not allowed here.
+    "rice": {"white", "brown", "long", "short", "medium", "grain", "jasmine", "basmati",
+             "arborio", "sushi", "glutinous", "sticky", "sweet", "parboiled", "instant",
+             "minute", "enriched", "converted", "uncooked", "cooked", "dry", "leftover",
+             "cold", "day", "old", "steamed", "hot", "wild"},
 }
 # Words that may accompany any staple without changing what it is.
 _GENERIC_MODIFIERS = {"taste", "to", "needed", "as", "more", "plus", "pinch",
@@ -248,13 +254,12 @@ def solve_basket(recipes_df, flyer_df, nutrition_targets, rating_store,
     # 1. Set up the real grocery cost variable
     grocery_cost = pulp.lpSum(flyer_df.loc[fi, "price"] * buy[fi] for fi in flyer_idx)
 
-    # 2. Preference penalty: proportional to how far a recipe's score has
-    # fallen below the prior (from low ratings or reported leftovers), so
-    # larger or repeated waste reports push the solver further away.
+    # 2. Preferences: star ratings (4-5 reward, 3 neutral, 1-2 penalize)
+    # and reported leftovers, at preference_weight dollars per point. A
+    # reward lowers a recipe's cost to the solver, a penalty raises it. The
+    # budget is unaffected: it limits the real grocery cost.
     preference_penalty = pulp.lpSum(
-        preference_weight
-        * max(0.0, rating_store.prior_mean - rating_store.get_score(rid))
-        * cook[rid]
+        -preference_weight * rating_store.preference(rid) * cook[rid]
         for rid in recipe_ids
     )
 
