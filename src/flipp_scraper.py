@@ -1,7 +1,54 @@
 # src/data/flipp_scraper.py
 import json
+import re
 from pathlib import Path
 import pandas as pd
+
+# Whole words only: plain substring checks dropped "eggplant" (plant),
+# "rosemary" (rose) and "chrysanthemum tea" (mum) from the flyer.
+_NON_FOOD = re.compile(
+    r"\b(?:tulips?|stems?|shampoos?|soaps?|toothpaste|poinsettias?|wreaths?|"
+    r"bouquets?|arrangements?|mums?|roses?|flowers?|plants?|detergents?|"
+    r"softeners?|gift cards?|zift|batter(?:y|ies)|paper towels?|toilet)\b",
+    re.IGNORECASE,
+)
+
+
+def deals_from_results(raw: list[dict], store_name: str) -> pd.DataFrame:
+    """Turn Flipp flyer item records (the "results" list of
+    `flyers items <id> --json`) into a flat DataFrame of priced food items."""
+    rows = []
+    for r in raw:
+        price = r.get("price")
+        # if no real price, skip to the next item
+        if price in (None, ""):
+            continue
+        # non-product design pieces on the flyer
+        if r.get("display_type") == 5:
+            continue
+        name = (r.get("name") or "").strip()
+        # if no real name then skip to next item
+        if not name:
+            continue
+        if _NON_FOOD.search(name):
+            continue
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            continue
+
+        rows.append({
+            "item_name": name,
+            "price": price,
+            "store": store_name,
+            "brand": r.get("brand"),
+            "image_url": r.get("cutout_image_url"),
+            "display_type": r.get("display_type"),
+            "valid_from": r.get("valid_from"),
+            "valid_to": r.get("valid_to"),
+        })
+    return pd.DataFrame(rows, columns=["item_name", "price", "store", "brand", "image_url",
+                                       "display_type", "valid_from", "valid_to"])
 
 
 def load_flipp_deals(path: Path, store_name: str) -> pd.DataFrame:
@@ -15,31 +62,4 @@ def load_flipp_deals(path: Path, store_name: str) -> pd.DataFrame:
     """
     with open(path, "r", encoding="utf-8") as f:
         raw = json.load(f).get("results", [])
-
-    #rows is going to be a list of dictionaries
-    rows = []
-    for r in raw:
-        price = r.get("price")
-        #if no real price, skip this block and go to the next
-        if price in (None, ""):
-            continue
-        # there are elements in the json file
-        # that aren't actual produce but just design peices on the flyer
-        if r.get("display_type") == 5:
-            continue
-        name = (r.get("name") or "").strip()
-        #if no real name then skip to next item in json
-        if not name:
-            continue
-
-        rows.append({
-            "item_name": name,
-            "price": float(price),
-            "store": store_name,
-            "valid_from": r.get("valid_from"),
-            "valid_to": r.get("valid_to"),
-        })
-    return pd.DataFrame(rows)
-
-# load_flipp_deals("/content/flyer.json", "Food Basics")
-  
+    return deals_from_results(raw, store_name)
