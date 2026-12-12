@@ -1,7 +1,18 @@
-# src/nlp/ingredient_matcher.py
+"""
+Match recipe ingredients to grocery items by their key words.
+
+Both sides are reduced to a set of key words ("2 boneless chicken breasts,
+diced" -> {chicken, breast}) and compared. Extra rules stop false matches:
+raw meat never matches a processed product (pork vs "pork & beans"), some
+foods have a list of words that make a product something else (egg vs
+"egg nog"), and the product's head noun must be the ingredient
+("Yoshi Egg playset" is a playset, not eggs).
+"""
 import re
 import pandas as pd
 
+# Words dropped before matching: preparation, size, quality, packaging and
+# filler words that don't say which food it is.
 _STOPWORDS = {
     "fresh", "large", "small", "medium", "chopped", "diced", "minced",
     "sliced", "peeled", "quartered", "halved", "grated", "shredded",
@@ -18,6 +29,7 @@ _STOPWORDS = {
     "container", "loaf", "loaves",
 }
 
+# Different names for the same food, mapped to the name used for matching.
 _ALIASES = {
     "scallion": "onion", "scallions": "onion",
     "aubergine": "eggplant", "courgette": "zucchini",
@@ -27,6 +39,7 @@ _ALIASES = {
     "walnut pieces": "walnut",
 }
 
+# A product with any of these words is a prepared food, never raw meat.
 _PROCESSED_MEAT_TERMS = {
     "bean", "beans", "sausage", "sausages", "roll", "rolls", "canned",
     "can", "meal", "dinner", "bacon", "ham", "salami", "pepperoni",
@@ -34,15 +47,19 @@ _PROCESSED_MEAT_TERMS = {
     "wiener", "wieners", "cooked", "breaded", "battered", "bites",
     "soup", "noodle", "noodles", "broth", "pie", "pies", "strips",
 }
+# Meat names and cuts (not used by the matcher itself; kept for reference).
 _RAW_MEAT_CUT_TERMS = {
     "shoulder", "loin", "chop", "chops", "roast", "tenderloin",
     "tenderloins", "rib", "ribs", "belly", "butt", "steak", "steaks",
     "ground", "mince", "minced", "chicken", "breast", "thigh", "thighs",
     "wing", "wings", "drumstick", "drumsticks", "beef", "pork", "lamb",
 }
+# Words that describe a food but are not required to match
+# ("boneless chicken breast" still matches "chicken breast").
 _MATCH_MODIFIERS = {"bone", "in", "boneless", "skinless", "fresh", "whole", "ground", "minced", "diced", "chopped", "sliced", "large", "small", "organic"}
 
 
+# Meats that get the strict raw-meat matching rules.
 _RAW_MEATS = {"pork", "beef", "chicken", "turkey", "lamb", "veal"}
 # food token -> product words that mean the product is something else
 _NOT_THE_FOOD = {
@@ -55,6 +72,7 @@ _NOT_THE_FOOD = {
     "cheese": {"sticks", "poppers", "cake", "cheesecake", "crackers", "macaroni", "mac",
                "dinner", "pasta", "sauce", "spread", "frosting", "perogie", "perogies"},
 }
+# Ground meat prefers a ground product when there is a choice.
 _GROUND_TERMS = {"ground", "mince", "minced"}
 # A raw-meat product names a cut (or is sold "fresh"); this keeps out soups,
 # pies and other products that merely contain the meat.
@@ -65,6 +83,9 @@ _CUT_WORDS = {"breast", "breasts", "thigh", "thighs", "wing", "wings", "drumstic
 
 
 def _is_raw_meat_ingredient(ingredient: str) -> bool:
+    """True if the ingredient is raw meat ("chicken thighs"), so it must
+    match a raw cut, not a processed product. False for sausages, bacon,
+    broth and other prepared meat items."""
     words = set(re.findall(r"[a-z]+", str(ingredient).casefold()))
     # "chicken sausage" or "beef bacon" is itself a processed product, so it
     # should be allowed to match processed flyer items.
@@ -90,16 +111,17 @@ def _singular(word: str) -> str:
 def tokens(name: str) -> set[str]:
     """Lowercase, strip punctuation/stopwords, singularize. Return a token set."""
     s = str(name).lower()
-    s = re.sub(r"\([^)]*\)", " ", s)
-    s = re.sub(r"[-/]", " ", s)
-    s = re.sub(r"[^a-z\s]", " ", s)
+    s = re.sub(r"\([^)]*\)", " ", s)  # drop "(about 2 cups)" notes
+    s = re.sub(r"[-/]", " ", s)       # "bone-in" -> "bone in"
+    s = re.sub(r"[^a-z\s]", " ", s)   # drop digits and punctuation
     toks = [t for t in s.split() if t and t not in _STOPWORDS and not t.isdigit()]
     toks = [_singular(t) for t in toks]
-    joined = " ".join(toks)
+    joined = " ".join(toks)  # whole phrase, so multi-word aliases can apply
     aliased = _ALIASES.get(joined, joined)
     return set(aliased.split())
 
 
+# Units and pack words in product names, skipped when finding the head noun.
 _SIZE_WORDS = {"g", "kg", "mg", "ml", "l", "lb", "lbs", "oz", "pk", "pack", "pkg",
                "ea", "each", "count", "ct", "x", "s", "per", "size", "value", "family"}
 
@@ -121,6 +143,9 @@ _GENERIC_TAIL = {"fillet", "portion", "piece", "slice", "block", "bag", "tray",
 
 
 def _head(text: str, skip_generic: bool = False) -> str | None:
+    """The head noun: the last key word, which usually says what the thing
+    is ("cheddar cheese" -> cheese). skip_generic also skips packaging words
+    at the end ("salmon fillets" -> salmon). None if no key word is left."""
     toks = [t for t in _ordered_tokens(text) if t not in _MATCH_MODIFIERS]
     if skip_generic:
         toks = [t for t in toks if t not in _GENERIC_TAIL] or toks
@@ -159,10 +184,11 @@ def _flyer_heads(name: str) -> set[str]:
     """Head nouns of a flyer item. Flyer names list alternatives, so each
     alternative has its own head: "BALDERSON CHEDDAR OR GOUDA CHEESE" ->
     {cheddar, cheese}; "Yoshi Egg playset" -> {playset}."""
-    text = re.split(r"\bproduct of\b", str(name), flags=re.IGNORECASE)[0]
-    pieces = re.split(r",|\bor\b|&|/|\band\b", text, flags=re.IGNORECASE)
+    text = re.split(r"\bproduct of\b", str(name), flags=re.IGNORECASE)[0]  # drop "product of Mexico"
+    pieces = re.split(r",|\bor\b|&|/|\band\b", text, flags=re.IGNORECASE)  # one piece per alternative
     heads = set()
     for piece in pieces:
+        # "pasta with sauce": the product is the pasta
         main = re.split(r"\bwith\b", piece, maxsplit=1, flags=re.IGNORECASE)[0]
         h = _head(main, skip_generic=True)
         if h:
@@ -193,8 +219,9 @@ def match_ingredient(ingredient: str, flyer_df: pd.DataFrame,
     """
     ing_tokens = tokens(ingredient)
     if not ing_tokens:
-        return flyer_df.iloc[0:0]
+        return flyer_df.iloc[0:0]  # nothing to match on: empty result
 
+    # Facts about the ingredient, worked out once before scanning the flyer.
     raw_meat = _is_raw_meat_ingredient(ingredient)
     ing_words = set(re.findall(r"[a-z]+", str(ingredient).casefold()))
     meat_words = ing_words & _RAW_MEATS
@@ -202,7 +229,7 @@ def match_ingredient(ingredient: str, flyer_df: pd.DataFrame,
     ing_head = _head(ingredient, skip_generic=True)
     ing_head = _ALIASES.get(ing_head, ing_head)  # scallion -> onion
 
-    scored = []
+    scored = []  # (score, flyer row index, row) for every product that passes
     for idx, row in flyer_df.iterrows():
         product_name = str(row["item_name"])
         product_words = set(re.findall(r"[a-z]+", product_name.casefold()))
@@ -247,6 +274,7 @@ def match_ingredient(ingredient: str, flyer_df: pd.DataFrame,
     if not scored:
         return flyer_df.iloc[0:0]
 
+    # Keep only the best-scoring products, cheapest first.
     best = max(s[0] for s in scored)
     # Keep the flyer DataFrame's original index: the MILP uses it to connect
     # each ingredient to the corresponding buy variable. Resetting here made
