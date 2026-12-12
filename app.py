@@ -12,9 +12,11 @@ from src.app_common import init_state, render_sidebar
 
 st.set_page_config(page_title="AI Meal Planner", page_icon="🥗", layout="wide")
 
-init_state()
+init_state()  # load saved ratings/penalties and default settings once per session
+# The sidebar is drawn here, not in the pages, so its values persist across pages.
 st.session_state["settings"] = render_sidebar()
 
+# Top navigation bar; page.run() executes the chosen page's script.
 page = st.navigation(
     [
         st.Page("app_pages/planner.py", title="Meal planner", icon=":material/restaurant:",
