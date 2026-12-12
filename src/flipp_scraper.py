@@ -1,4 +1,11 @@
-# src/data/flipp_scraper.py
+"""
+Turn raw Flipp flyer records into a clean pandas table of priced food items.
+
+Used for both the live flyers fetched by src/flipp_client.py and the saved
+Food Basics flyer (data/foodbasics_flyer.json) used when no stores are chosen.
+Output columns: item_name, price, store, brand, image_url, display_type,
+valid_from, valid_to.
+"""
 import json
 import re
 from pathlib import Path
@@ -30,8 +37,10 @@ def deals_from_results(raw: list[dict], store_name: str) -> pd.DataFrame:
         # if no real name then skip to next item
         if not name:
             continue
+        # flowers, soap, batteries and other non-food items
         if _NON_FOOD.search(name):
             continue
+        # prices like "2/$5" or "see store" are not usable numbers
         try:
             price = float(price)
         except (TypeError, ValueError):
