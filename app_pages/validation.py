@@ -41,6 +41,7 @@ except Exception as exc:
     st.error(f"Could not load recipes or flyer data: {exc}")
     st.stop()
 
+# The shared sidebar settings, in the forms the pricing and solver code expect.
 s = st.session_state["settings"]
 targets = {"calories": float(s["calories"]), "protein_g": float(s["protein"])}
 goal_ctx = {"targets": targets, "limits": dict(s["nutrient_limits"])}
@@ -71,12 +72,15 @@ with st.form("validation_form", border=False):
 
 
 def settings_key():
+    """The settings a run used, to warn when the sidebar has changed since."""
     return (s["postal"], tuple(s["chosen_stores"]), mode, budget, s["days"], s["meals_per_day"],
             s["recipes_per_week"], s["no_repeat"], s["meat_per_day"], tuple(sorted(targets.items())),
             tuple(sorted(s["nutrient_limits"].items())))
 
 
 def run_validation():
+    """Price the random weeks at the chosen stores, run the planner with the
+    same settings, and return every result row plus a summary per scenario."""
     progress = st.progress(0.0, text="Fetching flyers…")
     store_deals = fetch_store_deals(s["postal"], s["chosen_stores"], flyer, report=False)
     names = dict(zip(recipes["id"], recipes["name"].astype(str)))
@@ -91,6 +95,7 @@ def run_validation():
         ids = {r for w in weeks for r in w["selected_recipes"]}
         ingredients = [i for ings in recipes[recipes["id"].isin(ids)]["ingredients"] for i in ings]
         def lookup_progress(done, total):
+            """Move the progress bar as regular-price lookups finish."""
             progress.progress(0.05 + 0.05 * done / max(1, total),
                               text=f"Looking up regular prices: {done} of {total} new items "
                                    "(first run only; cached for a week)…")
@@ -98,7 +103,7 @@ def run_validation():
             flipp_client.store_listings(s["postal"], lookup_names(ingredients), lookup_progress)
         except flipp_client.FlippError as exc:
             st.warning(f"Regular prices unavailable: {exc}")
-    store_rng = random.Random(int(seed) + 1)
+    store_rng = random.Random(int(seed) + 1)  # repeatable "random store" picks
     rows = []
     for i, week in enumerate(weeks):
         progress.progress(0.1 + 0.6 * i / len(weeks), text=f"Pricing random week {i + 1} of {len(weeks)}…")
@@ -132,6 +137,7 @@ def run_validation():
             "planner_status": result["status"], "key": settings_key(), "mode": mode}
 
 
+# Results are kept in session state so they survive page switches.
 if run:
     st.session_state["validation"] = run_validation()
 
@@ -147,12 +153,14 @@ if res["key"] != settings_key():
 
 summary, rows = res["summary"], res["rows"]
 df = pd.DataFrame(rows)
+# Chart colours follow the app's light/dark theme; each scenario keeps its colour and shape.
 theme = "dark" if st.context.theme.type == "dark" else "light"
 colors = alt.Scale(domain=SCENARIO_ORDER, range=PALETTE[theme])
 shapes = alt.Scale(domain=SCENARIO_ORDER, range=SHAPES)
 
 
 def pct(x):
+    """0.25 -> "25%"."""
     return f"{x:.0%}"
 
 
@@ -170,8 +178,14 @@ if base:
         line += (" The planner found **no valid plan** with these settings "
                  f"(status: {res['planner_status']}); see the Meal planner page for the "
                  "smallest change that would make one possible.")
+        if res["planner_status"] == "Rejected":
+            line += (" Its schedules met every goal and rule but went over budget. Here the "
+                     "planner runs with an empty pantry (and no ratings) so the comparison is "
+                     "fair, so a plan that fits on the Meal planner page thanks to your pantry "
+                     "leftovers can be over budget here.")
     st.markdown(line)
 
+# One card per scenario with its headline numbers.
 cols = st.columns(len(SCENARIO_ORDER))
 for col, scenario in zip(cols, SCENARIO_ORDER):
     with col.container(border=True):
@@ -231,10 +245,10 @@ budget_rule = (
     + alt.Chart(budget_df).mark_text(align="left", baseline="top", dx=5, fontSize=12,
                                      color="#888888").encode(x="x:Q", y=alt.value(4), text="label:N")
 )
-goal_charts = []
+goal_charts = []  # one scatter chart per main goal
 for key, label, low, high, unit in res["goals"]:
     if key not in ("calories", "protein_g"):
-        continue
+        continue  # optional limits are covered by the table below
     # Label at the right end of the band, where points are sparse.
     band_df = pd.DataFrame({"lo": [low or 0], "hi": [high if high is not None else low * 2],
                             "x": [df["cost"].max()], "label": [f"Goal {range_text(low, high, unit)}"]})
@@ -248,6 +262,7 @@ for key, label, low, high, unit in res["goals"]:
         y=alt.Y(f"{key}_avg:Q", title=f"Average daily {label.lower()} ({unit})"),
         color=alt.Color("scenario:N", scale=colors, legend=alt.Legend(orient="top", title=None)),
         shape=alt.Shape("scenario:N", scale=shapes, legend=None),
+        # Planner points drawn larger so they stand out among the random weeks.
         size=alt.condition(alt.datum.scenario == PLANNER, alt.value(160), alt.value(60)),
         tooltip=[alt.Tooltip("scenario:N", title="Scenario"), alt.Tooltip("recipes:N", title="Recipes"),
                  alt.Tooltip("store:N", title="Store"), alt.Tooltip("cost:Q", title="Cost", format="$.2f"),
@@ -281,6 +296,7 @@ for sc in SCENARIO_ORDER:
 st.dataframe(pd.DataFrame(gap_rows), hide_index=True, width="stretch",
              alt="Table of how far each scenario's weeks were from the nutrition goals and budget.")
 
+# Scenario -> number of weeks with at least one unpriced ingredient.
 unpriced = {sc: summary[sc]["with_unpriced"] for sc in summary if summary[sc]["with_unpriced"]}
 if unpriced:
     st.caption("Some ingredients had no price anywhere, so those weeks' costs are slightly "
