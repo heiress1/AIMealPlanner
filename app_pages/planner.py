@@ -1,35 +1,28 @@
 """Meal planner page: builds day-by-day meal plans from the settings in the
 sidebar (rendered by app.py), prices them at the chosen stores, and takes
-ratings and leftover reports."""
+recipe ratings."""
 import json
 import math
 from datetime import date
 
 import pandas as pd
 import streamlit as st
-from PIL import Image
 
 from src import flipp_client, pantry
 from src.app_common import (
     COOKED_PLAN_PATH, CALORIE_LEEWAY, CALORIE_SHORTFALL, GOAL_LABELS, MULTI_STORE, ONE_STORE,
     PROTEIN_OVERSHOOT, RULE_LABELS, active_goals, get_data, goal_ranges, load_cooked_plan,
-    plan_cost, price_plan, range_text, run_search, save_ratings, save_waste_penalties,
+    plan_cost, price_plan, range_text, run_search, save_ratings,
     without_goals,
 )
 from src.quantities import portion_text
 from src.store_compare import comparison_table
-from src.vision.leftover_detector import LeftoverDetector
 
 # Candidates priced per change tried when looking for the smallest change.
 LOOSEN_CANDIDATES = 8
 
 st.title("🥗 AI Meal Planner")
 st.caption("Build a weekly meal plan from recipes and your local grocery flyers.")
-
-
-@st.cache_resource
-def get_leftover_detector():
-    return LeftoverDetector()
 
 
 try:
@@ -72,11 +65,13 @@ def schedule_exists(ctx, targets, limits):
 
 
 def enabled_rules(ctx):
+    """Names of the optional rules that are switched on."""
     rules = ctx["rules"]
     return [k for k in ("no_repeat", "meat_per_day") if rules.get(k)]
 
 
 def rules_without(ctx, key):
+    """The rules with one of them switched off."""
     return {**ctx["rules"], key: 0 if key == "meat_per_day" else False}
 
 
@@ -85,23 +80,35 @@ def diagnose(ctx):
     meal slots cannot all be filled), "rule" (an enabled optional rule),
     "nutrition", or "budget". Each check is a quick unpriced solve."""
     no_goals = without_goals(ctx, active_goals(ctx))
+    # 1. Without any nutrition goals, can every meal slot be filled?
     if not schedule_exists(ctx, *no_goals):
         for key in enabled_rules(ctx):
             if schedule_exists(with_settings(ctx, rules=rules_without(ctx, key)), *no_goals):
                 return {"failed": "rule", "rule": key, "with": "coverage"}
         return {"failed": "coverage"}
+    # 2. With the goals, ignoring cost?
     if not schedule_exists(ctx, ctx["targets"], ctx["limits"]):
         for key in enabled_rules(ctx):
             if schedule_exists(with_settings(ctx, rules=rules_without(ctx, key)),
                                ctx["targets"], ctx["limits"]):
                 return {"failed": "rule", "rule": key, "with": "nutrition"}
         return {"failed": "nutrition"}
+    # 3. Schedules exist, so only the budget can be stopping them.
     return {"failed": "budget"}
 
 
 def cheapest_priced(plans):
+    """The priced plan with the lowest full-shop cost, or None."""
     priced = [p for p in plans if p.get("full_cost") is not None]
     return min(priced, key=lambda p: p["full_cost"]) if priced else None
+
+
+def settings_key():
+    """The sidebar settings a plan was built with (shopping mode is checked
+    separately), to spot plans that no longer match the sidebar."""
+    return (postal, tuple(chosen_stores), float(budget), int(days), int(meals_per_day),
+            int(recipes_per_week), bool(no_repeat), int(meat_per_day), float(calories),
+            float(protein), tuple(sorted(nutrient_limits.items())))
 
 
 def request_rebuild(updates):
@@ -111,10 +118,11 @@ def request_rebuild(updates):
     st.session_state["auto_build"] = True
 
 
+# --- Build: fetch flyers, search for plans, store the result ------------------
 build_clicked = st.button("Build my meal plan", type="primary", width="stretch")
 if build_clicked or st.session_state.pop("auto_build", False):
     targets = {"calories": float(calories), "protein_g": float(protein)}
-    store_deals = {}
+    store_deals = {}  # store -> its flyer deals
     if chosen_stores:
         with st.spinner("Fetching flyers…"):
             for store in chosen_stores:
@@ -129,8 +137,10 @@ if build_clicked or st.session_state.pop("auto_build", False):
                 store_deals[store] = deals
                 st.caption(f"{store}: {len(deals)} flyer items, valid until {valid_to[:10]}.")
     if not store_deals:
-        store_deals = {"Food Basics": flyer}
+        store_deals = {"Food Basics": flyer}  # no stores chosen/fetched: saved flyer
     previously_used_names = set(st.session_state["used_recipe_names"])
+    # Everything the search needs; kept in session state so later reruns
+    # (pricing, the smallest-change search) use the same settings.
     ctx = {
         "store_deals": store_deals,
         "flyer": pd.concat(store_deals.values(), ignore_index=True),
@@ -169,7 +179,9 @@ if build_clicked or st.session_state.pop("auto_build", False):
                 candidates = loose.get("rejected_plans", [])
             result["cheapest_over_budget"] = cheapest_priced(candidates)
     result["mode"] = ctx["mode"]
+    result["settings_key"] = settings_key()
     st.session_state["basket_result"] = result
+    # Forget the choices made on the previous build's plans.
     st.session_state.pop("chosen_plan_rank", None)
     st.session_state.pop("change_options", None)
 
@@ -177,7 +189,7 @@ if build_clicked or st.session_state.pop("auto_build", False):
 def mark_plan_used(plan, mode):
     """Record a plan's recipes as used this month so later plans rotate,
     save what is left of this week's pack goods to the pantry, and remember
-    the plan's recipes for the leftovers report."""
+    the plan's recipes for rating."""
     comparison = plan_comparisons(plan)
     if comparison:
         if mode == MULTI_STORE:
@@ -210,12 +222,14 @@ def plan_comparisons(plan):
 
 
 def store_total_columns(totals, cheapest, label="{store}"):
+    """One metric per store: its total, tagged "Cheapest" and/or with its
+    number of unpriced items."""
     cols = st.columns(len(totals))
     for col, (store, t) in zip(cols, totals.items()):
         value = f"${t['total']:.2f}"
-        note = "Cheapest" if store == cheapest else None
-        if t["missing"]:
-            note = f"{t['missing']} item(s) unpriced"
+        notes = (["Cheapest"] if store == cheapest else []) + (
+            [f"{t['missing']} item(s) unpriced"] if t["missing"] else [])
+        note = " · ".join(notes) or None
         col.metric(label.format(store=store), value, delta=note,
                    delta_color="normal" if store == cheapest else "off")
 
@@ -228,19 +242,31 @@ def render_costs(plan, comparison, mode):
                 "the week; pantry leftovers used first; pantry staples like salt not counted)")
     store_total_columns(totals, cheapest, label="Cost if you shop only at {store}")
 
+    # Several stores chosen: also show the split-shop total and where each recipe is bought.
     if len(totals) > 1:
         details = plan.get("selected_recipe_diagnostics", {})
-        visits = {}
+        visits = {}  # store -> names of the recipes bought there
         for rid, store in multi["assignment"].items():
             visits.setdefault(store, []).append(details.get(rid, {}).get("recipe_name", f"Recipe {rid}"))
+        # Stores visited only for items the recipe's own store does not sell,
+        # or for weekly pack goods.
+        for store in multi["by_store"]:
+            visits.setdefault(store, [])
         breakdown = " · ".join(
-            f"**{store}** ${multi['by_store'].get(store, 0.0):.2f} ({', '.join(names)})"
-            for store, names in visits.items())
-        st.metric("Cost if you shop at the cheapest store per recipe", f"${multi['total']:.2f}",
+            f"**{store}** ${multi['by_store'].get(store, 0.0):.2f} "
+            f"({', '.join(names) if names else 'only items the other stores lack'})"
+            for store, names in visits.items() if multi["by_store"].get(store, 0.0) > 0 or names)
+        st.metric("Cost if you split the shop across stores", f"${multi['total']:.2f}",
                   delta=f"{multi['missing']} item(s) unpriced" if multi["missing"] else None,
                   delta_color="off")
-        st.caption(f"Each recipe bought at its cheapest store: {breakdown}. Weekly pack goods "
-                   "(eggs, cheese, milk…) are bought once, at whichever of those stores is cheapest.")
+        if multi.get("capped"):
+            st.caption(f"Splitting the shop would cost more than shopping only at **{cheapest}**, "
+                       f"so the split is just {cheapest}'s bill: {breakdown}.")
+        else:
+            st.caption(f"The cheapest way to split the recipes across your stores: {breakdown}. "
+                       "Any ingredient a recipe's store doesn't sell is bought at another store, "
+                       "and weekly pack goods (eggs, cheese, milk…) are bought once, at the "
+                       "cheapest store you visit.")
         if cheapest and multi["total"] >= totals[cheapest]["total"] - 0.005:
             st.info(f"Shopping only at **{cheapest}** costs the same or less for this plan, "
                     "so there is nothing to save by going to several stores.")
@@ -251,6 +277,7 @@ def render_costs(plan, comparison, mode):
     if not st.session_state.get("plan_postal"):
         st.caption("Enter a postal code and stores to see regular prices for items not on sale.")
 
+    # The shopping list for the way the user chose to shop.
     if mode == MULTI_STORE and len(totals) > 1:
         st.markdown("**Shopping list: several stores**")
         bill = multi
@@ -274,11 +301,13 @@ def render_costs(plan, comparison, mode):
         st.info("Nothing to buy: every priced ingredient is a pantry staple or already in your pantry.")
 
 
+# Column names for the schedule table, by meals per day.
 MEAL_NAMES = {1: ["Meal"], 2: ["Lunch", "Dinner"], 3: ["Breakfast", "Lunch", "Dinner"],
               4: ["Breakfast", "Lunch", "Snack", "Dinner"]}
 
 
 def meal_names(n):
+    """Names of a day's n meal slots ("Breakfast", ... or "Meal 1", ...)."""
     return MEAL_NAMES.get(n, [f"Meal {i}" for i in range(1, n + 1)])
 
 
@@ -313,6 +342,7 @@ def render_schedule(plan, ctx, mode, valid):
                                for d, day in enumerate(schedule, start=1)]),
                  hide_index=True, width="stretch")
 
+    # One row per day: each goal's value with ✓/✗, plus other nutrients for reference.
     goals = goal_ranges(ctx) if ctx else []
     rows, all_ok = [], True
     for d, nut in enumerate(plan.get("nutrition_by_day", []), start=1):
@@ -350,6 +380,8 @@ def render_schedule(plan, ctx, mode, valid):
 
 
 def render_plan(plan, mode, valid=True):
+    """Everything about one plan: schedule, costs, the "Cook this plan"
+    button (only if valid), and each recipe's ingredient matches."""
     ctx = st.session_state.get("search_ctx")
     render_schedule(plan, ctx, mode, valid)
     st.caption(f"{sum(plan.get('servings_cooked', {}).values())} servings cooked in total.")
@@ -371,6 +403,7 @@ def render_plan(plan, mode, valid=True):
         mark_plan_used(plan, mode)
         st.rerun()
 
+    # One expander per recipe: store prices, ingredients, steps, and matches.
     st.subheader("Recipes and ingredient matches")
     details = plan.get("selected_recipe_diagnostics", {})
     for recipe_id in plan["selected_recipes"]:
@@ -406,7 +439,8 @@ def render_plan(plan, mode, valid=True):
             }
             ingredients = recipe["ingredients"] if recipe is not None else []
             lines = (list(recipe.get("ingredient_lines") or []) if recipe is not None else [])
-            lines += [None] * (len(ingredients) - len(lines))
+            lines += [None] * (len(ingredients) - len(lines))  # pad if a line is missing
+            # Each ingredient with its amount and where it comes from.
             for ingredient, line in zip(ingredients, lines):
                 portion = portion_text(line, ingredient)
                 match = matched_by_ingredient.get(ingredient)
@@ -437,11 +471,13 @@ def render_plan(plan, mode, valid=True):
 
 
 
+# --- Smallest change: what to relax when no plan is possible -----------------
+
 def goal_change(goal, plan, ctx):
     """How a goal must change for `plan` to meet it on every day:
     (text, settings, relative size) or None."""
     values = [n[goal] for n in plan.get("nutrition_by_day", [])] or [plan["nutrition_per_day"][goal]]
-    lo, hi = min(values), max(values)
+    lo, hi = min(values), max(values)  # the plan's lowest and highest day
     if goal == "calories":
         target = ctx["targets"]["calories"]
         if lo < target - CALORIE_SHORTFALL:
@@ -467,6 +503,7 @@ def goal_change(goal, plan, ctx):
                     f"most 50% over it; this plan's highest day has {hi:.0f} g)",
                     {"protein": new}, (new - need) / need)
         return None
+    # An optional limit (fiber, fat, carbs): move whichever side is broken.
     low, high = ctx["limits"][goal]
     label = GOAL_LABELS[goal]
     if low and lo < low:
@@ -503,6 +540,7 @@ def with_goal(ctx, setting, value):
 
 
 def current_goal(ctx, setting):
+    """The current value of one nutrition setting (a sidebar key)."""
     if setting == "calories":
         return ctx["targets"]["calories"]
     if setting == "protein":
@@ -511,10 +549,13 @@ def current_goal(ctx, setting):
     return ctx["limits"][goal][0 if side == "min" else 1]
 
 
+# (label, what the setting is, unit) for wording suggested changes.
 GOAL_TEXT = {"calories": ("Calories", "daily target", "kcal"), "protein": ("Protein", "daily minimum", "g")}
 
 
 def goal_text(setting, old, new):
+    """A suggested change as a sentence: "Protein: lower the daily minimum
+    from 85 to 71 g (-14 g)"."""
     if setting in GOAL_TEXT:
         label, what, unit = GOAL_TEXT[setting]
     else:
@@ -529,8 +570,9 @@ def closest_goal(ctx, setting, works, plan, progress):
     schedule found with the goal dropped) and the current value, for the
     value closest to the current one that still gives a schedule within
     budget. Returns (value, plan)."""
-    step = 10 if setting == "calories" else 1
+    step = 10 if setting == "calories" else 1  # precision: 10 kcal or 1 g
     fails = current_goal(ctx, setting)
+    # Halve the gap each round until works and fails are one step apart.
     while abs(fails - works) > step:
         mid = int(round((works + fails) / 2 / step) * step)
         if mid in (works, fails):
@@ -552,6 +594,7 @@ def find_changes(ctx, result, progress):
     options = []
 
     def add(text, updates, size, plan):
+        """Record one change that works, with the plan it gives."""
         options.append({"text": text, "updates": updates, "size": size,
                         "cost": plan["full_cost"] if plan else None,
                         "budget": (ctx["weekly_budget"] / 7
@@ -576,6 +619,7 @@ def find_changes(ctx, result, progress):
             add(f"Turn off the optional rule \"{RULE_LABELS[key]}\"",
                 {f"rule_{key}": rules_without(ctx, key)[key]}, 0.0, plan)
 
+    # Changes to the plan's shape: fewer meals, more days, more recipes.
     m = ctx["meals_per_day"]
     if m > 1:
         progress(f"Trying {m - 1} meals per day…")
@@ -629,6 +673,7 @@ def find_changes(ctx, result, progress):
     return sorted(options, key=lambda o: o["size"])
 
 
+# What to tell the user for each failed constraint (see diagnose()).
 FAILURE_TEXT = {
     "coverage": "Not every meal slot can be filled: no combination of eligible recipes covers "
                 "{slots} meals ({days} days × {meals} a day) with {recipes} recipe(s) to rotate.",
@@ -658,12 +703,13 @@ def render_conflict(result, mode):
     lowest = result.get("cheapest_over_budget")
     if failed == "budget":
         checked = result.get("candidates_checked", 0)
-        where = "even split across stores" if result.get("mode") == MULTI_STORE else "at every store"
+        where = "even when split across stores" if result.get("mode") == MULTI_STORE else "at every store"
         if checked:
             st.caption(f"Checked {checked} schedule(s) that meet your goals and rules: each one's full "
                        f"shop costs more than ${ctx['budget']:.2f} {where}.")
 
     st.markdown("**Smallest change that would make a schedule possible**")
+    # None = not searched yet; [] = searched, nothing worked.
     options = st.session_state.get("change_options")
     if options is None:
         if st.button("Find the smallest change",
@@ -704,8 +750,13 @@ def render_conflict(result, mode):
                 render_plan(lowest, mode, valid=False)
 
 
+# --- Show the last build: plans in tabs, or why none was possible -------------
 result = st.session_state.get("basket_result")
 if result:
+    if result.get("settings_key") != settings_key():
+        st.warning("The sidebar settings changed since these plans were built, so they may not "
+                   "match them (recipes, budget, rules or goals). Click **Build my meal plan** "
+                   "to build plans for the new settings.", icon=":material/sync_problem:")
     mode = shopping_mode
     if result.get("mode") and result["mode"] != mode and len(st.session_state.get("store_deals") or {}) > 1:
         st.caption(f"You changed how you shop after building. The budget was checked for "
@@ -722,6 +773,7 @@ if result:
                        "because their full shop was over the plan budget at every store.")
 
         def tab_label(i, p):
+            """Tab title: "Plan 1 · $42.10 (+1 unpriced)"."""
             total, missing = costs[p["rank"]]
             if total is None:
                 return f"Plan {i}"
@@ -733,6 +785,7 @@ if result:
                 render_plan(plan, mode)
     else:
         render_conflict(result, mode)
+        # When recipes are the problem, show why each one was (not) eligible.
         if (result.get("diagnosis") or {}).get("failed") in ("coverage", "nutrition"):
             st.subheader("Recipe matching diagnostics")
             st.caption("Why each recipe was or was not eligible for a plan.")
@@ -744,7 +797,8 @@ if result:
                     st.write("Unmatched:", ", ".join(info.get("unmatched_ingredients", [])) or "None")
                     st.write("Pantry staples:", ", ".join(info.get("pantry_ingredients", [])) or "None")
 
-st.header("Rate a recipe or report leftovers")
+# --- Rating: stars feed the solver's preference term on the next build --------
+st.header("Rate a recipe")
 
 # The recipe list is limited to one plan's recipes, never the whole database.
 plan_recipe_sets = {}  # label -> [(recipe id, name)]
@@ -755,6 +809,7 @@ for _i, _p in enumerate(_plans, start=1):
     plan_recipe_sets[_label] = [
         (rid, _p["selected_recipe_diagnostics"].get(rid, {}).get("recipe_name", str(rid)))
         for rid in _p["selected_recipes"]]
+# Also offer the last cooked plan, unless it is already one of the plans above.
 _cooked = load_cooked_plan()
 if _cooked and _cooked.get("recipes"):
     _cooked_ids = [r["id"] for r in _cooked["recipes"]]
@@ -774,6 +829,7 @@ else:
     chosen_id = st.selectbox(f"Which recipe was this? ({plan_label})", list(_names),
                              format_func=lambda rid: _names[rid], key=f"leftover_recipe_{plan_label}")
 
+# How each star rating affects future plans (see src/rating_model.py).
 STAR_EFFECT = {5: "reward", 4: "reward", 3: "neutral", 2: "penalty", 1: "penalty"}
 if chosen_id is not None:
     st.subheader("Rate it")
@@ -784,7 +840,7 @@ if chosen_id is not None:
         st.caption(f"Your ratings so far: {', '.join(f'{r}★' for r in _past)}")
     _stars = st.feedback("stars", key=f"stars_{chosen_id}")  # 0-4, or None
     if st.button("Save rating", disabled=_stars is None):
-        stars = int(_stars) + 1
+        stars = int(_stars) + 1  # the widget counts from 0
         st.session_state["ratings"].setdefault(chosen_id, []).append(stars)
         save_ratings(st.session_state["ratings"])
         effect = {"reward": "Future plans will favour this recipe.",
@@ -792,33 +848,6 @@ if chosen_id is not None:
                   "penalty": "Future plans will avoid this recipe."}[STAR_EFFECT[stars]]
         st.success(f"Saved {stars}★ for {_names[chosen_id]}. {effect} "
                    "Build a new plan to apply it.")
-
-st.subheader("Report leftovers")
-st.caption("Upload a photo of the leftovers. The vision model identifies food labels; choose the leftover amount yourself because it does not measure portion size.")
-upload = st.file_uploader("Upload a dish photo", type=["jpg", "jpeg", "png", "webp"])
-leftover_amount = st.select_slider("How much was left?", options=["A little", "Some", "A lot"], value="Some")
-if st.button("Analyze leftovers", disabled=upload is None or chosen_id is None):
-    try:
-        photo = Image.open(upload).convert("RGB")
-        with st.spinner("Analyzing the photo…"):
-            detected = get_leftover_detector().analyze_plate(photo, confidence_threshold=0.20)
-        st.session_state["last_leftover_report"] = {
-            "recipe_id": chosen_id, "detected": detected, "amount": leftover_amount,
-        }
-        if detected:
-            penalty = {"A little": 0.5, "Some": 1.0, "A lot": 2.0}[leftover_amount]
-            existing = st.session_state["waste_penalties"].get(chosen_id, 0.0)
-            st.session_state["waste_penalties"][chosen_id] = existing + penalty
-            save_waste_penalties(st.session_state["waste_penalties"])
-            st.success(f"Detected: {', '.join(detected)}. Added a {leftover_amount.lower()}-leftover penalty to this recipe. Generate a new plan to apply it.")
-        else:
-            st.info("No food labels passed the confidence threshold; no penalty was added.")
-    except Exception as exc:
-        st.error(f"Could not analyze the image: {exc}")
-
-last_report = st.session_state.get("last_leftover_report")
-if last_report:
-    st.caption(f"Latest report: {last_report['amount']} leftovers for recipe {last_report['recipe_id']}; detected labels: {', '.join(last_report['detected']) or 'none'}.")
 
 if st.session_state.get("used_recipe_ids"):
     st.caption(f"Recipes already used this month in this browser session: {len(st.session_state['used_recipe_ids'])}")
