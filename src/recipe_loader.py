@@ -1,6 +1,9 @@
-# src/data/recipe_loader.py
 """
 Load a recipe CSV into a clean DataFrame for the MILP.
+
+Keeps only real meals (no desserts, drinks or sides), splits each
+ingredients cell into one clean name per ingredient, and reads the
+per-serving nutrition.
 
  CSV columns:
     id, recipe_name, prep_time, cook_time, total_time, servings, yield,
@@ -61,6 +64,7 @@ def parse_time_to_minutes(value) -> float:
 #the different kinda of fractions and unit words the recipe cvs uses
 FRACTIONS = "½¼¾⅓⅔⅛⅜⅝⅞"
 
+# Units stripped from the front of an ingredient line ("2 cups flour" -> "flour").
 UNIT_WORDS = (
     r"cups?|tbsps?|tablespoons?|tsps?|teaspoons?|"
     r"g|grams?|kg|kilograms?|mg|milligrams?|"
@@ -70,6 +74,15 @@ UNIT_WORDS = (
     r"slices?|pieces?|sprigs?|stalks?|heads?|sheets?|"
     r"pinch(?:es)?|dash(?:es)?|count|each|units?"
 )
+
+
+# A comma clause made only of these words describes the food that follows,
+# so it is kept with it ("skinless, boneless chicken breast").
+DESCRIPTOR_WORDS = {
+    "skinless", "boneless", "bone-in", "fresh", "frozen", "thawed", "large",
+    "medium", "small", "lean", "extra", "ripe", "organic", "raw", "cooked",
+    "whole", "peeled", "seedless", "unsalted", "salted", "low-sodium", "and",
+}
 
 
 def normalize_text(text: str) -> str:
@@ -115,7 +128,14 @@ def strip_qty_unit(line: str) -> str:
     ingredient = re.sub(rf"^(?:{UNIT_WORDS})\b\s*", "", ingredient)           # drop unit
     ingredient = re.sub(r"^of\s+", "", ingredient)
     ingredient = re.sub(r"^optional:?\s*", "", ingredient)
-    ingredient = re.split(r",\s*", ingredient)[0]                              # first clause only
+    # Keep the first clause that names a food. Leading descriptor-only clauses
+    # are kept as part of it, so "skinless, boneless chicken breast halves"
+    # stays whole instead of collapsing to "skinless".
+    clauses = re.split(r",\s*", ingredient)
+    lead = []
+    while len(clauses) > 1 and set(clauses[0].split()) <= DESCRIPTOR_WORDS:
+        lead.append(clauses.pop(0))
+    ingredient = " ".join(lead + [clauses[0]])
     ingredient = re.sub(r"\s+", " ", ingredient).strip(" ,.;")
     return ingredient
 
@@ -124,7 +144,13 @@ def parse_ingredients(cell) -> list[str]:
     """ingredient string -> list of ingredient names"""
     #first calls the split_ingredients function to split into a list
     #then calls strip_qty_unit to get just the ingredient on its own
-    return [n for n in (strip_qty_unit(p) for p in split_ingredients(cell)) if n]
+    return [n for n, _ in parse_ingredient_lines(cell)]
+
+
+def parse_ingredient_lines(cell) -> list[tuple[str, str]]:
+    """ingredient string -> [(ingredient name, original line with its amount)]"""
+    pairs = ((strip_qty_unit(p), p) for p in split_ingredients(cell))
+    return [(n, p) for n, p in pairs if n]
 
 def parse_nutrition(cell) -> dict[str, float]:
     """Get nutrient data from csv
@@ -138,6 +164,7 @@ def parse_nutrition(cell) -> dict[str, float]:
         return out
     #helper function to find nutrient in nutrient cell
     def grab(pattern: str, field: str) -> None:
+        """Find '<nutrient> ... <number> g' in the cell and store the number."""
         m = re.search(pattern + r"[^,]*?(\d+(?:\.\d+)?)\s*g", cell, re.I)
         if m:
             out[field] = float(m.group(1))
@@ -152,13 +179,29 @@ def parse_nutrition(cell) -> dict[str, float]:
     out["calories"] = round(4 * out["protein_g"] + 4 * out["carbs_g"] + 9 * out["fat_g"], 1)
     return out
 
+# A recipe is a meal if its category path or title contains one of these.
 MEAL_KEYWORDS = {"main", "meat", "seafood", "poultry", "chicken","turkey",
                   "beef", "pork", "fish", "pasta", "soup", "stew",
                   "salad", "breakfast", "egg", "curry", "stir-fry", 
-                  "brunch", "stews", 
-                 "everyday", "bbq", "grilling", "lunch", "dinner"}
+                  "brunch", "stews",
+                 "bbq", "grilling", "lunch", "dinner"}
+# "everyday" was removed: "/Everyday Cooking/" is a generic category that let
+# desserts (Angel Lush) and baby food through as meals.
 
-def is_meal(cuisine_path) -> bool:
+# Exclusions take priority over MEAL_KEYWORDS (for example, a smoothie may
+# be categorized as breakfast but should not be treated as a full meal).
+EXCLUDED_RECIPE_KEYWORDS = {
+    "smoothie", "smoothies", "dessert", "desserts", "snack", "snacks",
+    "cookie", "cookies", "cake", "cakes", "candy", "candies",
+    "brownie", "brownies", "bar", "bars", "drink", "drinks", "beverage",
+    "beverages", "cocktail", "cocktails", "appetizer", "appetizers",
+    # Not a full meal: sides, condiments, sweet breads, baby food.
+    "side dish", "side dishes", "sauces and condiments", "salad dressing recipes",
+    "breakfast bread recipes", "bread recipes", "baby food", "pie", "pies",
+    "pudding", "puddings", "muffin", "muffins",
+}
+
+def is_meal(cuisine_path, recipe_name="") -> bool:
     """checks to see if the recipe is an actual meal
     and not a snack, dessert, etc
     checked using the meal_keywords set
@@ -167,7 +210,10 @@ def is_meal(cuisine_path) -> bool:
     if not isinstance(cuisine_path, str):
         return False
     
-    path_lower = cuisine_path.lower()
+    path_lower = f"{cuisine_path} {recipe_name}".casefold()
+    if any(re.search(rf"\b{re.escape(keyword)}\b", path_lower)
+           for keyword in EXCLUDED_RECIPE_KEYWORDS):
+        return False
     #only keeps recipes that are actual meals
     return any(keyword in path_lower for keyword in MEAL_KEYWORDS)
 
@@ -180,13 +226,13 @@ def load_recipes(path: Path) -> pd.DataFrame:
 
     #clean up recipes to only use real meals and not desserts
     df = pd.read_csv(path, encoding="utf-8", encoding_errors="replace")
-    df = df[df["cuisine_path"].apply(is_meal)]   # <-- the filter
-    df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
+    df = df[df.apply(
+        lambda row: is_meal(row["cuisine_path"], row.get("recipe_name", "")),
+        axis=1,
+    )]
+    df = df.loc[:, ~df.columns.str.startswith("Unnamed")]  # drop blank index columns
 
-    #turn all the cleaned up data into a dataframe for pandas manipulation
-    # df = pd.read_csv(path, encoding="utf-8", encoding_errors="replace")
-    # df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
-
+    # Fail early with a clear message if the CSV is not the expected format.
     required = {"id", "recipe_name", "ingredients", "nutrition", "servings"}
     missing = required - set(df.columns)
     if missing:
@@ -203,8 +249,12 @@ def load_recipes(path: Path) -> pd.DataFrame:
                             .apply(parse_time_to_minutes),
         "cuisine":        df.get("cuisine_path", "").astype(str),
         "ingredients":    df["ingredients"].apply(parse_ingredients),
+        # Original line (with amount) for each ingredient, same order as "ingredients".
+        "ingredient_lines": df["ingredients"].apply(lambda c: [p for _, p in parse_ingredient_lines(c)]),
+        "directions":     df.get("directions", pd.Series([""] * len(df))).fillna("").astype(str),
     })
 
+    # Per-serving nutrition, one column per nutrient.
     nut = df["nutrition"].apply(parse_nutrition)
     out["calories"]  = nut.apply(lambda d: d["calories"])
     out["protein_g"] = nut.apply(lambda d: d["protein_g"])
@@ -212,6 +262,7 @@ def load_recipes(path: Path) -> pd.DataFrame:
     out["fat_g"]     = nut.apply(lambda d: d["fat_g"])
     out["carbs_g"]   = nut.apply(lambda d: d["carbs_g"])
 
+    # Unusable recipes: no ingredients, or no nutrition data to plan with.
     out = out[out["ingredients"].map(len) > 0]
     out = out[out["calories"] > 0]
     return out.reset_index(drop=True)
